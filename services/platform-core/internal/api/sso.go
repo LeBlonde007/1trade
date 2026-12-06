@@ -293,7 +293,9 @@ func (s *Server) ssoMetadata(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/samlmetadata+xml")
-	_, _ = w.Write(out)
+	// nosniff: a browser must never sniff this XML into HTML.
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write(out) //nolint:gosec // G705: encoding/xml output (escaped); the path's tenant id only selects the row
 }
 
 // ssoStart serves POST /v1/auth/sso/start {email}: the IdP URL to send the browser to, with an

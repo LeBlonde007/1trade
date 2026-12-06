@@ -51,7 +51,7 @@ func (c *Client) post(ctx context.Context, path, idemKey string, body any) (int,
 	if err != nil {
 		return 0, nil, fmt.Errorf("settle: encode %s: %w", path, err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(b)) //nolint:gosec // G704: base URL is operator config (or the e2e test env); callers pass constant paths
 	if err != nil {
 		return 0, nil, fmt.Errorf("settle: build %s: %w", path, err)
 	}
@@ -60,7 +60,7 @@ func (c *Client) post(ctx context.Context, path, idemKey string, body any) (int,
 	if idemKey != "" {
 		req.Header.Set("Idempotency-Key", idemKey)
 	}
-	resp, err := c.http.Do(req)
+	resp, err := c.http.Do(req) //nolint:gosec // G704: see NewRequestWithContext above
 	if err != nil {
 		return 0, nil, fmt.Errorf("settle: %s: %w", path, err)
 	}

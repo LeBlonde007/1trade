@@ -102,7 +102,7 @@ func (c *Client) Settle(ctx context.Context, t engine.Trade) error {
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/credits/settle-trade", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/credits/settle-trade", bytes.NewReader(body)) //nolint:gosec // G704: base URL is operator config (or the e2e test env), path is a constant; no request data
 	if err != nil {
 		return fmt.Errorf("settle: build request: %w", err)
 	}
@@ -110,7 +110,7 @@ func (c *Client) Settle(ctx context.Context, t engine.Trade) error {
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Idempotency-Key", t.TradeID)
 
-	resp, err := c.http.Do(req)
+	resp, err := c.http.Do(req) //nolint:gosec // G704: see NewRequestWithContext above
 	if err != nil {
 		return fmt.Errorf("settle: trade %s: %w", t.TradeID, err)
 	}

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 )
@@ -54,7 +55,7 @@ func run(d *Detector, evs []event) []Alert {
 
 // rules lists the rules of the alerts, for compact assertions.
 func rules(as []Alert) []string {
-	out := []string{}
+	out := make([]string, 0, len(as))
 	for _, a := range as {
 		out = append(out, a.Rule+"/"+a.TenantID)
 	}
@@ -90,7 +91,8 @@ func TestWashTrade(t *testing.T) {
 		t.Errorf("round-trip evidence = %v", a[0])
 	}
 	near := func(n int) []event {
-		evs := []event{rt[0]}
+		evs := make([]event, 0, 1+n)
+		evs = append(evs, rt[0])
 		for i := range n {
 			buyer, seller := "B", "A"
 			if i%2 == 1 {
@@ -143,7 +145,7 @@ func TestSpoofing(t *testing.T) {
 // TestLayering: four bids at three+ levels pulled within a minute while the tenant sells.
 func TestLayering(t *testing.T) {
 	layer := func(prices ...string) []event {
-		var evs []event
+		evs := make([]event, 0, 2*len(prices)+1)
 		for i, p := range prices {
 			evs = append(evs, accept(fmt.Sprintf("L%d", i), "L", "TEXT-SPOT", "buy", "50", p, at(time.Duration(i)*time.Second)))
 		}
@@ -199,7 +201,7 @@ func TestCrossProduct(t *testing.T) {
 // TestExcessiveCancellation: 25 orders for one trade trips the ratio — once per window.
 func TestExcessiveCancellation(t *testing.T) {
 	churn := func(trades int) []event {
-		var evs []event
+		evs := make([]event, 0, trades+50)
 		for i := range trades {
 			evs = append(evs, trade(fmt.Sprintf("k%d", i), "EAI-IDX", "K", "Z", "buy", "1", "0.001", at(time.Duration(i)*time.Second)))
 		}
@@ -220,7 +222,7 @@ func TestExcessiveCancellation(t *testing.T) {
 // trade-based rule (position limit) still applies to it.
 func TestPaperQuoterExemption(t *testing.T) {
 	ladder := func(tenant string, paper bool) []event {
-		var evs []event
+		evs := make([]event, 0, 6*9) // 6 rounds of 4 accepts, 1 trade and 4 cancels
 		for round := range 6 {
 			base := time.Duration(round) * 5 * time.Second
 			for i, px := range []string{"0.001200", "0.001199", "0.001198", "0.001197"} {
@@ -290,14 +292,18 @@ func TestRedeliveryIsIgnored(t *testing.T) {
 
 // scenario is every rule firing once, for replay and contract tests.
 func scenario() []event {
-	var evs []event
-	evs = append(evs, trade("t1", "EAI-IDX", "A", "B", "buy", "100", "1.000", at(0)),
-		trade("t2", "EAI-IDX", "B", "A", "buy", "100", "1.000", at(time.Minute)))
-	evs = append(evs, background(5, "H100-SPOT")...)
-	evs = append(evs, accept("big", "S", "H100-SPOT", "sell", "500", "3.10", at(10*time.Second)),
-		trade("x1", "H100-SPOT", "S", "M", "buy", "20", "3.00", at(12*time.Second)),
-		cancel("big", "S", "user_cancel", "0", at(15*time.Second)))
-	return evs
+	return slices.Concat(
+		[]event{
+			trade("t1", "EAI-IDX", "A", "B", "buy", "100", "1.000", at(0)),
+			trade("t2", "EAI-IDX", "B", "A", "buy", "100", "1.000", at(time.Minute)),
+		},
+		background(5, "H100-SPOT"),
+		[]event{
+			accept("big", "S", "H100-SPOT", "sell", "500", "3.10", at(10*time.Second)),
+			trade("x1", "H100-SPOT", "S", "M", "buy", "20", "3.00", at(12*time.Second)),
+			cancel("big", "S", "user_cancel", "0", at(15*time.Second)),
+		},
+	)
 }
 
 // TestReplayIsDeterministicAndIdempotent: same stream → same alerts; the same detector never raises

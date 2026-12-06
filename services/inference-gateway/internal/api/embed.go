@@ -136,7 +136,7 @@ func (s *Server) transcriptions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxAudioBytes+1<<20)
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
+	if err := r.ParseMultipartForm(8 << 20); err != nil { //nolint:gosec // G120: r.Body is capped by MaxBytesReader on the line above
 		writeErr(w, http.StatusBadRequest, "bad_request", "a multipart body with model and file (at most 25 MiB) is required")
 		return
 	}

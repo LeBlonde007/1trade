@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math/big"
+	"slices"
 	"sort"
 	"time"
 )
@@ -172,13 +173,14 @@ func (d *Detector) OnTrade(t Trade) []Alert {
 	d.addPosition(p, t.Buyer.TenantID, t.ProductID, qty)
 	d.addPosition(p, t.Seller.TenantID, t.ProductID, -qty)
 
-	var out []Alert
-	out = append(out, d.washTrade(p, t, qty, price)...)
-	out = append(out, d.markingTheClose(p, t)...)
-	out = append(out, d.crossProduct(p, t, aggressor)...)
-	out = append(out, d.positionLimit(p, t, t.Buyer.TenantID)...)
-	out = append(out, d.positionLimit(p, t, t.Seller.TenantID)...)
-	return out
+	// slices.Concat evaluates the rules left to right (the order they always ran in) and allocates once.
+	return slices.Concat(
+		d.washTrade(p, t, qty, price),
+		d.markingTheClose(p, t),
+		d.crossProduct(p, t, aggressor),
+		d.positionLimit(p, t, t.Buyer.TenantID),
+		d.positionLimit(p, t, t.Seller.TenantID),
+	)
 }
 
 // addPosition adjusts a tenant's net position in a product.

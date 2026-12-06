@@ -111,8 +111,9 @@ const buildIndexChart = async () => {
   if (!indexCanvas.value) return
 
   const root = getComputedStyle(document.documentElement)
-  const brandHex = root.getPropertyValue('--brand').trim() || '#D4AF37'
-  const t3Hex = root.getPropertyValue('--text-3').trim() || '#7E786C'
+  // Both tokens are 6-digit hex in every theme (tokens.css); the gradient appends an alpha byte.
+  const brandHex = root.getPropertyValue('--brand').trim()
+  const t3Hex = root.getPropertyValue('--text-3').trim()
   // The original hardcoded a black 4%-alpha grid, which is invisible on midnight.
   // Derive it from the theme's own hairline instead.
   const gridCol = root.getPropertyValue('--border').trim() || 'rgba(216,197,163,0.12)'

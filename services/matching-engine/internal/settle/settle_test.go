@@ -80,7 +80,7 @@ func TestBodyMatchesContract(t *testing.T) {
 	}
 	check := func(name string, obj map[string]any) {
 		props, required := keys(name)
-		var got []string
+		got := make([]string, 0, len(obj))
 		for k := range obj {
 			got = append(got, k)
 		}

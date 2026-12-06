@@ -82,7 +82,7 @@ func (f *httpLedger) serve(w http.ResponseWriter, r *http.Request) {
 		if len(ids) > limit {
 			ids, next = ids[:limit], ids[limit-1]
 		}
-		data := []map[string]any{}
+		data := make([]map[string]any, 0, len(ids))
 		for _, id := range ids {
 			data = append(data, map[string]any{"order_id": id, "tenant_id": f.res[id].tenant, "is_paper": true, "state": "open"})
 		}
