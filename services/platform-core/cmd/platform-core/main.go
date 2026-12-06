@@ -21,6 +21,9 @@ var Version = "dev"
 func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	cfg := config.Load()
+	if _, err := obs.InitTracing(context.Background(), "platform-core"); err != nil {
+		slog.Warn("tracing disabled", "err", err)
+	}
 	if cfg.DatabaseURL == "" {
 		slog.Error("DATABASE_URL is required")
 		os.Exit(1)
@@ -46,6 +49,11 @@ func main() {
 		Addr:              cfg.Addr,
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
+	}
+	if cfg.SkipDomainDNS() {
+		slog.Warn("SSO_DEV_SKIP_DNS on: SSO domains verify without a DNS TXT record (dev only)")
+	} else if cfg.SSODevSkipDNS {
+		slog.Warn("SSO_DEV_SKIP_DNS ignored outside dev", "env", cfg.Env)
 	}
 	slog.Info("platform-core listening", "addr", cfg.Addr, "env", cfg.Env, "version", Version)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {

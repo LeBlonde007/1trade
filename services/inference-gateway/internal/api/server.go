@@ -7,6 +7,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -41,11 +42,14 @@ type Server struct {
 	usage   events.Publisher
 	credit  CreditChecker
 	mux     *http.ServeMux
+	latency *latencies
+	// now is the clock for model lifecycle decisions (nil = time.Now); tests set it.
+	now func() time.Time
 }
 
 // New builds the routed handler. credit may be nil to disable the pre-flight balance check.
 func New(cfg config.Config, backend model.Backend, usage events.Publisher, credit CreditChecker) *Server {
-	s := &Server{cfg: cfg, auth: auth.NewResolver(cfg), backend: backend, usage: usage, credit: credit, mux: http.NewServeMux()}
+	s := &Server{cfg: cfg, auth: auth.NewResolver(cfg), backend: backend, usage: usage, credit: credit, mux: http.NewServeMux(), latency: newLatencies()}
 	s.routes()
 	return s
 }
@@ -62,6 +66,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/chat/vision", s.visionChat) // VLM: prompt + image → text (bills text)
 	s.mux.HandleFunc("POST /v1/images/generations", s.imageGenerations)
 	s.mux.HandleFunc("POST /v1/audio/speech", s.audioSpeech)
+	s.mux.HandleFunc("POST /v1/embeddings", s.embeddings)
+	s.mux.HandleFunc("POST /v1/audio/transcriptions", s.transcriptions)
 	s.mux.HandleFunc("POST /v1/videos", s.submitVideo)                 // async text-to-video: submit
 	s.mux.HandleFunc("GET /v1/videos/{id}", s.getVideo)                // poll job status
 	s.mux.HandleFunc("GET /v1/videos/{id}/content", s.getVideoContent) // stream the finished mp4
@@ -72,7 +78,11 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAuth(w, r); !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": catalog.ListServable(s.cfg.InferenceModelMap)})
+	data := catalog.Listing(s.cfg.InferenceModelMap, s.clock())
+	for i := range data {
+		data[i].Trade1.LatencyP50MS = s.latency.p50(data[i].ID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 }
 
 // requireAuth resolves the caller from the bearer credential (API key or tenant JWT); on failure it
@@ -119,9 +129,8 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "model and messages are required")
 		return
 	}
-	m, found := catalog.Lookup(req.Model)
+	m, found := s.resolveModel(w, req.Model)
 	if !found {
-		writeErr(w, http.StatusNotFound, "model_not_found", "unknown model: "+req.Model)
 		return
 	}
 	// In the catalogue but with no upstream on this deployment — say so, rather than forwarding a
@@ -160,11 +169,16 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	start := time.Now()
 	res, err := s.backend.Chat(r.Context(), model.ChatRequest{Model: req.Model, Messages: msgs, MaxTokens: req.MaxTokens})
+	if errors.Is(err, model.ErrModelCold) {
+		w.Header().Set("Retry-After", "30")
+		writeErr(w, http.StatusServiceUnavailable, "model_loading", req.Model+" is not loaded right now; retry shortly")
+		return
+	}
 	if err != nil {
 		serverError(w, err)
 		return
 	}
-	latency := int(time.Since(start).Milliseconds())
+	latency := elapsedMS(start)
 	total := res.PromptTokens + res.CompletionTokens
 	units, err := pricing.UnitsForTokens(m.Trade1.Price, total)
 	if err != nil {
@@ -190,24 +204,25 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	// Emit AFTER the response completes (exactly once). request_id is the ledger's debit idempotency key.
-	s.meter(p, m, req.Model, res, units, latency, requestID)
+	s.meter(r.Context(), p, m, req.Model, res, units, latency, requestID)
 }
 
 // meter emits exactly one inference.usage.v1 event for a served request. Best-effort: a publish
 // failure is logged, never fails the customer (the response was already produced).
-func (s *Server) meter(p auth.Principal, m catalog.Model, modelID string, res model.ChatResult, units string, latencyMS int, requestID string) {
+func (s *Server) meter(ctx context.Context, p auth.Principal, m catalog.Model, modelID string, res model.ChatResult, units string, latencyMS int, requestID string) {
+	s.latency.record(modelID, latencyMS)
 	in, out, lat := res.PromptTokens, res.CompletionTokens, latencyMS
 	metrics.RecordInference(modelID, m.Trade1.Modality, in, out)
 	e := events.UsageEvent{
 		RequestID: requestID, TenantID: p.TenantID, Model: modelID,
-		Modality: m.Trade1.Modality, CreditType: m.Trade1.CreditType,
+		Modality: eventModality(m), CreditType: m.Trade1.CreditType,
 		InputTokens: &in, OutputTokens: &out, Units: units, LatencyMS: &lat,
 		IsPaper: p.IsPaper, TS: time.Now().UTC().Format(time.RFC3339),
 	}
 	if p.SubAccountID != "" {
 		e.SubAccountID = &p.SubAccountID
 	}
-	if err := s.usage.PublishUsage(e); err != nil {
+	if err := s.usage.PublishUsage(ctx, e); err != nil {
 		slog.Error("publish inference.usage.v1 failed", "request_id", requestID, "err", err)
 	}
 }
@@ -233,9 +248,8 @@ func (s *Server) imageGenerations(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "model and prompt are required")
 		return
 	}
-	m, found := catalog.Lookup(req.Model)
+	m, found := s.resolveModel(w, req.Model)
 	if !found {
-		writeErr(w, http.StatusNotFound, "model_not_found", "unknown model: "+req.Model)
 		return
 	}
 	// In the catalogue but with no upstream on this deployment — say so, rather than forwarding a
@@ -283,7 +297,7 @@ func (s *Server) imageGenerations(w http.ResponseWriter, r *http.Request) {
 		serverError(w, err)
 		return
 	}
-	latency := int(time.Since(start).Milliseconds())
+	latency := elapsedMS(start)
 	count := len(res.B64)
 	units, err := pricing.UnitsForCount(m.Trade1.Price, count)
 	if err != nil {
@@ -299,24 +313,25 @@ func (s *Server) imageGenerations(w http.ResponseWriter, r *http.Request) {
 		"created": time.Now().Unix(), "model": req.Model, "data": data,
 	})
 	// Emit AFTER the response (exactly once). request_id is the ledger's debit idempotency key.
-	s.meterImage(p, m, req.Model, count, units, latency, requestID)
+	s.meterImage(r.Context(), p, m, req.Model, count, units, latency, requestID)
 }
 
 // meterImage emits one inference.usage.v1 event for an image-generation request (units = image count),
 // billed in `image` credits. Best-effort, like meter — a publish failure never fails the customer.
-func (s *Server) meterImage(p auth.Principal, m catalog.Model, modelID string, count int, units string, latencyMS int, requestID string) {
+func (s *Server) meterImage(ctx context.Context, p auth.Principal, m catalog.Model, modelID string, count int, units string, latencyMS int, requestID string) {
+	s.latency.record(modelID, latencyMS)
 	lat := latencyMS
 	metrics.RecordInference(modelID, m.Trade1.Modality, 0, 0)
 	e := events.UsageEvent{
 		RequestID: requestID, TenantID: p.TenantID, Model: modelID,
-		Modality: m.Trade1.Modality, CreditType: m.Trade1.CreditType,
+		Modality: eventModality(m), CreditType: m.Trade1.CreditType,
 		Units: units, LatencyMS: &lat,
 		IsPaper: p.IsPaper, TS: time.Now().UTC().Format(time.RFC3339),
 	}
 	if p.SubAccountID != "" {
 		e.SubAccountID = &p.SubAccountID
 	}
-	if err := s.usage.PublishUsage(e); err != nil {
+	if err := s.usage.PublishUsage(ctx, e); err != nil {
 		slog.Error("publish inference.usage.v1 (image) failed", "request_id", requestID, "err", err)
 	}
 	_ = count // count is reflected in `units`; kept for symmetry with meter()'s signature
@@ -344,9 +359,8 @@ func (s *Server) audioSpeech(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "model and input are required")
 		return
 	}
-	m, found := catalog.Lookup(req.Model)
+	m, found := s.resolveModel(w, req.Model)
 	if !found {
-		writeErr(w, http.StatusNotFound, "model_not_found", "unknown model: "+req.Model)
 		return
 	}
 	// In the catalogue but with no upstream on this deployment — say so, rather than forwarding a
@@ -391,7 +405,7 @@ func (s *Server) audioSpeech(w http.ResponseWriter, r *http.Request) {
 	}
 	// Bill speech credits = price × chars / 1K (UnitsForTokens computes price × n / 1000).
 	units, _ := pricing.UnitsForTokens(m.Trade1.Price, len(req.Input))
-	s.meterImage(p, m, req.Model, len(req.Input), units, 0, "ttsreq_"+uuid.NewString())
+	s.meterImage(r.Context(), p, m, req.Model, len(req.Input), units, 0, "ttsreq_"+uuid.NewString())
 	if ctype == "" {
 		ctype = "audio/wav"
 	}
@@ -423,9 +437,8 @@ func (s *Server) visionChat(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Prompt) == "" {
 		req.Prompt = "Describe what is shown."
 	}
-	m, found := catalog.Lookup(req.Model)
+	m, found := s.resolveModel(w, req.Model)
 	if !found {
-		writeErr(w, http.StatusNotFound, "model_not_found", "unknown model: "+req.Model)
 		return
 	}
 	// In the catalogue but with no upstream on this deployment — say so, rather than forwarding a
@@ -473,7 +486,7 @@ func (s *Server) visionChat(w http.ResponseWriter, r *http.Request) {
 		"usage": map[string]any{"prompt_tokens": res.PromptTokens, "completion_tokens": res.CompletionTokens, "total_tokens": total},
 	})
 	// Token-based billing; modality=vision / credit_type=text come from the catalog entry.
-	s.meter(p, m, req.Model, model.ChatResult{PromptTokens: res.PromptTokens, CompletionTokens: res.CompletionTokens}, units, int(time.Since(start).Milliseconds()), requestID)
+	s.meter(r.Context(), p, m, req.Model, model.ChatResult{PromptTokens: res.PromptTokens, CompletionTokens: res.CompletionTokens}, units, elapsedMS(start), requestID)
 }
 
 // videoRequest is the text-to-video submit body.
@@ -496,9 +509,8 @@ func (s *Server) submitVideo(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "model and prompt are required")
 		return
 	}
-	m, found := catalog.Lookup(req.Model)
+	m, found := s.resolveModel(w, req.Model)
 	if !found {
-		writeErr(w, http.StatusNotFound, "model_not_found", "unknown model: "+req.Model)
 		return
 	}
 	// In the catalogue but with no upstream on this deployment — say so, rather than forwarding a
@@ -535,7 +547,7 @@ func (s *Server) submitVideo(w http.ResponseWriter, r *http.Request) {
 	}
 	// Bill one clip on a successful submit (units = price × 1).
 	units, _ := pricing.UnitsForCount(m.Trade1.Price, 1)
-	s.meterImage(p, m, req.Model, 1, units, 0, "vidreq_"+uuid.NewString())
+	s.meterImage(r.Context(), p, m, req.Model, 1, units, 0, "vidreq_"+uuid.NewString())
 	writeJSON(w, http.StatusAccepted, map[string]any{"id": job.ID, "status": job.Status, "model": req.Model})
 }
 

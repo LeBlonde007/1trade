@@ -15,7 +15,7 @@ spec:
       labels: { app: platform-core }
     spec:
       # Apply migrations before the service starts (idempotent: CREATE ... IF NOT EXISTS).
-      # SQL comes from the platform-core-migrations ConfigMap (0001_init.sql … 0006_conversations.sql).
+      # SQL comes from the platform-core-migrations ConfigMap (every migrations/NNNN_*.sql, applied in name order).
       initContainers:
         - name: migrate
           image: postgres:16-alpine
@@ -42,8 +42,11 @@ spec:
           image: 1trade/platform-core:dev
           ports: [{ containerPort: 8001 }]
           envFrom:
+            - configMapRef: { name: otel-env, optional: true }   # OTLP endpoint for traces; created by install-data-plane.sh OBS=1
             - configMapRef: { name: platform-core-env }
             - secretRef: { name: platform-auth }   # PLATFORM_JWT_SECRET — the signing key it issues with
+            - secretRef: { name: billing-bank, optional: true }   # WIRE_* receiving-bank details (v1.9); absent = wires unavailable
+            - secretRef: { name: platform-mfa, optional: true }   # MFA_ENC_KEY (v1.7); absent = derived from the JWT secret
           livenessProbe:
             httpGet: { path: /healthz, port: 8001 }
             periodSeconds: 10

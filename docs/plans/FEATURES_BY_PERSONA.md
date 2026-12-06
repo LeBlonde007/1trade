@@ -47,16 +47,20 @@ each step marked done / showcase / paused. Pair with [STATUS.md](STATUS.md) (tre
 |---|---|---|---|
 | Browse the **live model catalog** | `/inference` | ✅ | F08 (v0.2.0) |
 | **Buy credits** — Stripe checkout → webhook → ledger mint | `/wallet/buy` | ✅ (mock Stripe in dev) | F06 (v0.2.1) |
+| Pay by **card, ACH bank debit or USD wire** — US dollars only | `/wallet/buy` | ✅ live (2026-09-28) | F06 |
 | **Run inference** (chat) → **real per-token debit** + session meter | `/inference` | ✅ | F08/F09 (v0.2.7) |
 | Convert credits (AI-index ↔ text), 1% spread | `/wallet` convert | ✅ | F07 (v0.2.5) |
 | **Rent + manage GPU instances** — provision / stop / start / delete | `/compute` · `/compute/new` | ✅ | **F13 (v0.3.0)** |
+| **Reserve GPUs** for 1 / 6 / 12 months (17 / 27 / 33% off), prepaid in GPU credits; set aside, used first | `/compute/reserve` | ✅ live | F14 (2026-09-28) |
+| **Multi-node clusters** — whole 8-GPU nodes on one InfiniBand fabric, all-or-nothing; >32 GPUs via sales | `/compute/clusters` | ✅ live (mock-GPU fabric) | F15 (2026-09-28) |
 | Wallet — live balances + transaction movements | `/wallet` | ✅ | F05 (v0.2.6) |
 | Mint an **API key** (shown once) | `/settings` | ✅ | F02 (v0.2.8) |
 | Drive it all from the **CLI** — `login / infer / gpu / credits / keys` | `1trade …` | ✅ | F04 + F13 |
 | Console ops · budgets · purchase history | `/console` | ✅ | F20 · F06 |
 | **Admin home** — Settings → Account links to live Billing · Team · SSO · Audit (sidebar stays product-only) | `/settings` · `/enterprise/billing` | ✅ **live billing** (budget get/set · real balances + MTD spend · purchase history; honest Stripe/sandbox) | F06 (v0.3.11) |
 | Audit log + RBAC (admin actions → queryable trail) | `/enterprise/audit` | ✅ backend + **rich screen live** (filters + before→after diffs, admin-only) | F03 (v0.1.2) + F23 |
-| Enterprise team management + SAML SSO + sub-accounts | `/enterprise/teams` · `/enterprise/sso` | 🟩 **screens live + honest** (real account · member · roles · RBAC ref; sub-accounts / invites / SAML / SCIM / 2FA tagged M4 — no mock) | F02/F03 (M4) |
+| Team management — **members, email invitations (single-use link → `/invite`), sub-accounts with their own funded balances** | `/enterprise/teams` · `/invite` | ✅ live (2026-09-28) | F03 (M4) |
+| **SAML SSO** (per-tenant IdP, domain routing, JIT, enforce) · **2FA** (TOTP + recovery codes) | `/enterprise/sso` · `/login` · `/settings` | ✅ live (2026-09-28); SCIM not built | F02 (M4) |
 
 **Live today:** all of Phase 1 (→ console) + Phase 2, **including** the rich audit screen (F23) and
 the live Settings → Account admin home — **Billing · Team · SSO · Audit are all real screens on live
@@ -74,11 +78,11 @@ is **M4** (the Team & SSO screens are live today and label exactly what's M4).
 |---|---|---|---|---|
 | 1 | Sign up (pick **Datacenter** account type) | `/signup` | ✅ | F02 |
 | 2 | Verify email | `/onboarding/verify` | ✅ | F02 |
-| 3 | DC dashboard — capacity / utilization overview | `/datacenter` | ⬜ showcase | F16 (M3/M4) |
-| 4 | Register GPU capacity (tier · count · region) | `/datacenter/register` | ⬜ showcase | F17 (M4) |
-| 5 | Capacity joins the **one supply pool** (owned + partner) | supply abstraction | ⬜ not built | F16 (M3) |
-| 6 | GPU attestation / proof-of-authenticity | — | ⬜ not built | F19 (M5) |
-| 7 | Get paid — escrow + streamed payout per usage | — | ⬜ not built | F18 (M4) |
+| 3 | DC dashboard — capacity, health, in-use, GPU-hours served | `/datacenter` | ✅ live | F17 (2026-09-28) |
+| 4 | Register GPU capacity (tier · count · region · SLA) | `/datacenter/register` | ✅ live (activates when attestation passes) | F17 (2026-09-28) |
+| 5 | Capacity joins the **one supply pool** (owned + partner), drains on suspend | supply abstraction | ✅ built | F16 (2026-09-28) |
+| 6 | GPU attestation / proof-of-authenticity (KYB · signed GPU report · challenge · telemetry · bond) | `/datacenter` | ✅ built (stand-in signing root until NVIDIA NRAS) | F19 (2026-09-28) |
+| 7 | Get paid — payout statements per usage, holdback, disputes | `/datacenter` | ✅ built (real wires licence-gated) | F18 (2026-09-28) |
 | 8 | Wallet + settings (shared account layer) | `/wallet` · `/settings` | ✅ | F05 / F02 |
 
 **Live today:** steps 1–2, 8. **Everything supply-specific (3–7) is showcase / not built.**

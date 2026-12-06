@@ -102,10 +102,22 @@ These are authored alongside Phase 1 so the switch-on is a config flip, not a re
 
 | Contract | Status |
 |---|---|
-| `openapi/trading.yaml` | specced; backed by mock data adapter in `matching-engine` |
+| `openapi/trading.yaml` | v1.1.0 — paper venue live in `matching-engine` (paper order entry; real money 503 EXCHANGE_PAUSED); mock adapter without the journal |
 | `events/trades.executed.v1.yaml` | specced |
 | `events/orders.state.v1.yaml` | specced |
-| `events/surveillance.alert.v1.yaml` | specced |
+| `events/surveillance.alert.v1.yaml` | authored 2026-09-27 (it was listed as specced but missing); detectors emit it, publishing not yet wired |
+| `openapi/credit.yaml` v1.1 cash + `settle-trade` · `events/cash.tx.v1.yaml` | authored + implemented 2026-09-27 (ADR-0004); paper only |
+| `openapi/credit.yaml` v1.2 order reservations (`reserve` / `release`; available = balance − locked on every debit) | authored + implemented in credit-ledger 2026-09-27; engine side built (reserve as risk check, in-order release, orphan reconciler) |
+| `openapi/credit.yaml` v1.3 open-reservation listing, release `reason`, `RESERVATION_CLOSED` | authored + implemented 2026-09-28 (credit-ledger serves it; matching-engine's reconciler consumes it) |
+| `openapi/inference.yaml` v1.1 catalog metadata + model lifecycle (Deprecation/Sunset headers, 410 `model_retired`) | authored + implemented 2026-09-28 (F10); consumers: web console, CLI |
+| `openapi/supply.yaml` v1.0 partner supply sources (register / heartbeat / suspend / retire / usage; activation by operations) | authored + implemented 2026-09-28 in compute-control (F16/F17) |
+| `openapi/supply.yaml` v1.1 partner payouts (agreements, cycles, wire / dispute / resolve / holdback; paper statements never wired) | authored + implemented 2026-09-28 (F18) |
+| `openapi/compute.yaml` v1.2 reserved capacity (quote / buy / list; holds; prepaid usage units 0) + clusters (create / list / get / delete); `events/compute.usage.v1` units note | authored + implemented 2026-09-28 (F14/F15) |
+| `openapi/platform-core.yaml` v1.6 team management (members, invitations, sub-accounts + transfer); `openapi/credit.yaml` v1.4 transfer (+ `transfer` operation on `credit.tx.v1`) | authored + implemented 2026-09-28 (F03) |
+| `openapi/platform-core.yaml` v1.11 `account_type` on signup + `/v1/auth/me` (product surface only; grants nothing) | authored + implemented 2026-09-29 |
+| `openapi/platform-core.yaml` v1.7 two-factor (TOTP, recovery codes, login challenge) · v1.8 SAML SSO (per-tenant IdP, domain routing, JIT, enforcement) | authored + implemented 2026-09-28 (F02) |
+| `openapi/platform-core.yaml` v1.9 payment methods, USD only (checkout `method` card/ach; wires invoice + treasury receipt; settle-only booking keyed per purchase) | authored + implemented 2026-09-28 (F06) |
+| `openapi/supply.yaml` v1.2 GPU attestation (five layers, nonce challenges, activation gate, drift suspends) | authored + implemented 2026-09-28 (F19) |
 
 ---
 
@@ -116,12 +128,12 @@ This table is the explicit cross-service coupling map. Every cell is a contract.
 | Producer ↓ / Consumer → | platform-core | credit-ledger | inference-ml | compute-platform | settlement-trust | index-service | trading-frontend | CLI |
 |---|---|---|---|---|---|---|---|---|
 | `platform-core` (auth) | — | jwt | jwt | jwt | jwt | jwt | jwt | jwt |
-| `credit-ledger` | balance API | — | debit API | debit API | mint/burn API | (none) | balance API | balance API |
+| `credit-ledger` | balance API · paper-cash grant | — | debit API | debit API | mint/burn API | (none) | balance API · cash balances · cash.tx.v1 | balance API · cash balances |
 | `inference-ml` | usage events | inference.usage.v1 → debit | — | (none) | (none) | (none) | catalog API | catalog API |
 | `compute-platform` | quota API | compute.usage.v1 → debit | (schedules pods) | — | partner.capacity.v1 | (none) | instances API | instances API |
 | `settlement-trust` | partner DC mgmt | mint/burn calls | (none) | capacity attestation | — | (none) | partner portal | (none) |
 | `index-service` | (none) | (none) | (none) | (none) | (none) | — | index API | index API |
-| `matching-engine` (Phase 2) | (none) | settle on fill | (none) | (none) | (none) | trades feed | trading API | trading API |
+| `matching-engine` (Phase 2) | (none) | reserve / release / settle-trade API (credit.yaml v1.2) | (none) | (none) | (none) | trades feed | trading API | trading API |
 | `market-maker` (Phase 2) | (none) | (none) | (none) | (none) | (none) | (none) | (none) | (none) |
 | `surveillance` (Phase 2) | (none) | (none) | (none) | (none) | (none) | mark-to-close flags | alert events | (none) |
 

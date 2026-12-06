@@ -8,24 +8,44 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/trade1/platform-core/internal/api"
 	"github.com/trade1/platform-core/internal/billing"
 	"github.com/trade1/platform-core/internal/config"
 	"github.com/trade1/platform-core/internal/domain"
 	"github.com/trade1/platform-core/internal/store"
-	"github.com/google/uuid"
 )
 
 const webhookSecret = "whsec_test_f06_abc"
 
 // stubBooker records BookPurchase calls instead of hitting the ledger.
 type stubBooker struct {
-	mu    sync.Mutex
-	calls []billing.PurchaseBooking
+	mu     sync.Mutex
+	calls  []billing.PurchaseBooking
+	grants []paperGrant
+}
+
+// paperGrant is one recorded GrantPaperCash call.
+type paperGrant struct{ tenantID, amount, key string }
+
+// GrantPaperCash records the paper-cash grant (billing.PaperCashGranter).
+func (b *stubBooker) GrantPaperCash(_ context.Context, tenantID, amount, key string) error {
+	b.mu.Lock()
+	b.grants = append(b.grants, paperGrant{tenantID, amount, key})
+	b.mu.Unlock()
+	return nil
+}
+
+// grantSnapshot returns the recorded paper-cash grants.
+func (b *stubBooker) grantSnapshot() []paperGrant {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]paperGrant(nil), b.grants...)
 }
 
 // BookPurchase records the booking.
@@ -34,6 +54,18 @@ func (b *stubBooker) BookPurchase(_ context.Context, pb billing.PurchaseBooking)
 	b.calls = append(b.calls, pb)
 	b.mu.Unlock()
 	return nil
+}
+
+// purchases returns the recorded bookings that are purchases — excluding the one-time trial-credit
+// grant every new account now receives at signup, which is not what the billing tests measure.
+func (b *stubBooker) purchases() []billing.PurchaseBooking {
+	var out []billing.PurchaseBooking
+	for _, c := range b.snapshot() {
+		if !strings.HasPrefix(c.IdempotencyKey, "trial-grant:") {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // snapshot returns the recorded bookings.
@@ -121,7 +153,7 @@ func TestBillingCheckoutAndWebhook(t *testing.T) {
 	eventID := "evt_" + uuid.NewString()
 	payload, _ := json.Marshal(map[string]any{
 		"id": eventID, "type": "checkout.session.completed",
-		"data": map[string]any{"object": map[string]any{"id": sessionID}},
+		"data": map[string]any{"object": map[string]any{"id": sessionID, "payment_status": "paid"}},
 	})
 	sign := func(p []byte) string {
 		ts := time.Now().Unix()
@@ -130,17 +162,17 @@ func TestBillingCheckoutAndWebhook(t *testing.T) {
 	if code := postWebhook(payload, sign(payload)); code != 200 {
 		t.Fatalf("webhook status %d", code)
 	}
-	calls := booker.snapshot()
-	if len(calls) != 1 || calls[0].Amount != "500.000000" || calls[0].CreditType != "text" || calls[0].IdempotencyKey != eventID || calls[0].TenantID == "" {
+	calls := booker.purchases()
+	if len(calls) != 1 || calls[0].Amount != "500.000000" || calls[0].CreditType != "text" || calls[0].IdempotencyKey != "purchase:"+purchaseID || calls[0].TenantID == "" {
 		t.Fatalf("unexpected booking: %+v", calls)
 	}
 
-	// replay → still 200, same idempotency key (ledger dedupes → no double-mint)
+	// replay → still 200, same idempotency key (one booking per purchase; the ledger dedupes)
 	if code := postWebhook(payload, sign(payload)); code != 200 {
 		t.Fatalf("replay webhook status %d", code)
 	}
-	calls = booker.snapshot()
-	if len(calls) != 2 || calls[1].IdempotencyKey != eventID {
+	calls = booker.purchases()
+	if len(calls) != 2 || calls[1].IdempotencyKey != "purchase:"+purchaseID {
 		t.Fatalf("replay should re-book under the same idempotency key: %+v", calls)
 	}
 
@@ -161,7 +193,7 @@ func TestBillingCheckoutAndWebhook(t *testing.T) {
 
 // TestMockCheckoutAutoSettles covers the dev/sandbox path: with BillingAutoSettle + MockStripe, a
 // checkout books the credits inline (no webhook) and reports settled=true. Idempotency key is the
-// synthetic evt_mock_<purchase_id>, distinct from the real webhook's Stripe event id.
+// purchase itself (purchase:<id>), the same one the webhook uses, so the two can never double-mint.
 func TestMockCheckoutAutoSettles(t *testing.T) {
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
@@ -219,8 +251,8 @@ func TestMockCheckoutAutoSettles(t *testing.T) {
 		t.Fatalf("expected settled=true on a mock auto-settle checkout: %+v", co)
 	}
 	purchaseID, _ := co["purchase_id"].(string)
-	calls := booker.snapshot()
-	if len(calls) != 1 || calls[0].Amount != "1000.000000" || calls[0].CreditType != "text" || calls[0].IdempotencyKey != "evt_mock_"+purchaseID {
+	calls := booker.purchases()
+	if len(calls) != 1 || calls[0].Amount != "1000.000000" || calls[0].CreditType != "text" || calls[0].IdempotencyKey != "purchase:"+purchaseID {
 		t.Fatalf("auto-settle should book exactly once with the synthetic key: %+v", calls)
 	}
 

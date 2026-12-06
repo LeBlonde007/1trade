@@ -71,13 +71,13 @@ const FLAG = 'M428.2 0L428.2 235.76L262.61 235.76L182.43 290.45L169.89 323.36L13
       <template v-if="faceted">
         <defs>
           <linearGradient :id="`${uid}-fl`" gradientUnits="userSpaceOnUse" x1="215" y1="0" x2="215" y2="1000">
-            <stop offset="0" stop-color="#E8CD75" /><stop offset="1" stop-color="#C9A233" />
+            <stop offset="0" style="stop-color: var(--mark-flag-top)" /><stop offset="1" style="stop-color: var(--mark-flag-bottom)" />
           </linearGradient>
           <linearGradient :id="`${uid}-st`" gradientUnits="userSpaceOnUse" x1="215" y1="0" x2="215" y2="1000">
-            <stop offset="0" stop-color="#C9A544" /><stop offset="1" stop-color="#A87833" />
+            <stop offset="0" style="stop-color: var(--mark-stem-top)" /><stop offset="1" style="stop-color: var(--mark-stem-bottom)" />
           </linearGradient>
           <linearGradient :id="`${uid}-ba`" gradientUnits="userSpaceOnUse" x1="215" y1="0" x2="215" y2="1000">
-            <stop offset="0" stop-color="#A67433" /><stop offset="1" stop-color="#6E4419" />
+            <stop offset="0" style="stop-color: var(--mark-base-top)" /><stop offset="1" style="stop-color: var(--mark-base-bottom)" />
           </linearGradient>
         </defs>
         <path :fill="`url(#${uid}-ba)`" :d="BASE" />

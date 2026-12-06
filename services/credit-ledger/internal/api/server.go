@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
 
 	"github.com/trade1/credit-ledger/internal/config"
 	"github.com/trade1/credit-ledger/internal/domain"
@@ -45,7 +46,15 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/credits/burn", s.movement(domain.OpBurn, -1))
 	s.mux.HandleFunc("GET /v1/credits/audit/chain-verify", s.chainVerify)
 	s.mux.HandleFunc("POST /v1/credits/convert", s.convert)
+	s.mux.HandleFunc("POST /v1/credits/transfer", s.transfer)
 	s.mux.HandleFunc("GET /v1/credits/conversion-rates", s.conversionRates)
+	s.mux.HandleFunc("GET /v1/credits/cash/balances", s.cashBalances)
+	s.mux.HandleFunc("GET /v1/credits/cash/transactions", s.cashTransactions)
+	s.mux.HandleFunc("POST /v1/credits/paper-cash/grant", s.grantPaperCash)
+	s.mux.HandleFunc("POST /v1/credits/settle-trade", s.settleTrade)
+	s.mux.HandleFunc("POST /v1/credits/reserve", s.reserve)
+	s.mux.HandleFunc("POST /v1/credits/release", s.release)
+	s.mux.HandleFunc("GET /v1/credits/reservations", s.listReservations)
 }
 
 // readyz checks the DB is reachable.
@@ -86,12 +95,31 @@ func (s *Server) listTransactions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	isPaper := r.URL.Query().Get("is_paper") != "false"
-	txs, err := s.st.ListTransactions(r.Context(), p.TenantID, isPaper, 50)
+	limit, ok := parseTxLimit(r.URL.Query().Get("limit"))
+	if !ok {
+		writeErr(w, http.StatusUnprocessableEntity, "bad_request", "limit must be an integer from 1 to 200")
+		return
+	}
+	txs, err := s.st.ListTransactions(r.Context(), p.TenantID, isPaper, limit)
 	if err != nil {
 		serverError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"transactions": toTxDTOs(txs)})
+}
+
+// parseTxLimit reads the ?limit page size from credit.yaml listTransactions (1–200, default 50). An
+// absent value means the default; anything else out of range is rejected rather than silently clamped,
+// so a caller asking for 500 learns it got a bounded page instead of assuming it saw everything.
+func parseTxLimit(raw string) (int, bool) {
+	if raw == "" {
+		return 50, true
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || n > 200 {
+		return 0, false
+	}
+	return n, true
 }
 
 // movementBody is the union of the single-leg movement request bodies (purchase/debit/mint/burn).
@@ -176,6 +204,17 @@ func (s *Server) chainVerify(w http.ResponseWriter, r *http.Request) {
 		serverError(w, err)
 		return
 	}
+	// Cash chains are audited by the same call (credit.yaml v1.1): one broken chain of either kind
+	// makes the tenant's ledger not ok.
+	if ok {
+		var cashChecked int
+		ok, cashChecked, firstBad, err = s.st.VerifyCashChain(r.Context(), tenantID)
+		if err != nil {
+			serverError(w, err)
+			return
+		}
+		checked += cashChecked
+	}
 	resp := map[string]any{"ok": ok, "checked": checked}
 	if !ok {
 		resp["first_bad_tx_id"] = firstBad
@@ -195,6 +234,7 @@ type balanceDTO struct {
 
 type txDTO struct {
 	TxID         string `json:"tx_id"`
+	TenantID     string `json:"tenant_id,omitempty"`
 	CreditType   string `json:"credit_type"`
 	Operation    string `json:"operation"`
 	Amount       string `json:"amount"`
@@ -208,7 +248,7 @@ type txDTO struct {
 // toTxDTO maps a domain transaction to its contract shape.
 func toTxDTO(t domain.Transaction) txDTO {
 	return txDTO{
-		TxID: t.TxID, CreditType: string(t.CreditType), Operation: string(t.Operation),
+		TxID: t.TxID, TenantID: t.TenantID, CreditType: string(t.CreditType), Operation: string(t.Operation),
 		Amount: t.Amount.String(), ReferenceID: t.ReferenceID, BalanceAfter: t.BalanceAfter.String(),
 		IsPaper: t.IsPaper, CreatedAt: t.CreatedAt.UTC().Format("2006-01-02T15:04:05.999999999Z07:00"),
 		ChainHash: t.ChainHash,

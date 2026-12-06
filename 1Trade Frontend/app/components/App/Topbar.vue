@@ -15,7 +15,6 @@ import {
   Activity,
   LogOut,
   Building2,
-  ExternalLink,
   Wallet,
   Menu,
 } from 'lucide-vue-next'
@@ -30,10 +29,24 @@ const unreadCount = useState<number>('notif-unread', () => 2)
 const personaCx = usePersona()
 const isTrader = computed(() => personaCx.persona.value === 'trader')
 
-// ─── Live index ticker ───────────────────────────────────────
-const indexPrice = ref(0.001005)
-const indexChange = ref(0.0018)
+// ─── Trader chrome: live AI Index market + paper cash ────────
+const indexPrice = ref(0)
+const indexChange = ref(0) // fraction (0.0018 = 0.18%)
+const paperCash = ref<number | null>(null)
 let tickerInterval: ReturnType<typeof setInterval> | null = null
+
+/** loadTraderChrome reads the EAI-IDX paper market's last/24h change and the caller's paper cash. */
+async function loadTraderChrome() {
+  try {
+    const r = await $fetch<{ summary: { last: string; change_pct_24h: string } }>('/api/trading/products/EAI-IDX')
+    indexPrice.value = Number(r.summary.last)
+    indexChange.value = Number(r.summary.change_pct_24h) / 100
+  } catch { /* keep the last values */ }
+  try {
+    const c = await $fetch<{ balances: { balance: string; locked_amount: string }[] }>('/api/wallet/cash-balances')
+    paperCash.value = (c.balances ?? []).reduce((s, b) => s + Number(b.balance), 0)
+  } catch { /* keep the last value */ }
+}
 
 // ─── User / org session (real identity from useAuth) ─
 interface Org {
@@ -103,13 +116,10 @@ function onKeyDown(e: KeyboardEvent) {
 onMounted(() => {
   document.addEventListener('mousedown', onDocMouseDown)
   document.addEventListener('keydown', onKeyDown)
-  // The index ticker only drives the trader market pill — don't run it otherwise.
+  // The market pill and paper cash are trader chrome — don't poll for anyone else.
   if (isTrader.value) {
-    tickerInterval = setInterval(() => {
-      const drift = (Math.random() - 0.5) * 0.000002
-      indexPrice.value = Math.max(0.0009, Math.min(0.0011, indexPrice.value + drift))
-      indexChange.value = (indexPrice.value - 0.001) / 0.001
-    }, 3000)
+    void loadTraderChrome()
+    tickerInterval = setInterval(() => { void loadTraderChrome() }, 10000)
   }
 })
 
@@ -138,7 +148,7 @@ function orgTypeLabel(t: 'personal' | 'lab' | 'enterprise'): string {
         <span class="brand-text">1TRADE</span>
       </NuxtLink>
 
-      <!-- AI-Index market pill — trading only (paused exchange). Hidden for AI company / datacenter. -->
+      <!-- AI-Index market pill — trader only (paper exchange). Hidden for AI company / datacenter. -->
       <NuxtLink v-if="isTrader" to="/markets/eai-idx" class="market-pill">
         <span class="sym">EAI-IDX</span>
         <span class="name">AI Index</span>
@@ -150,11 +160,11 @@ function orgTypeLabel(t: 'personal' | 'lab' | 'enterprise'): string {
 
     <!-- Right: balance + search + bell + avatar -->
     <div class="right">
-      <!-- Trader: USD trading balance (paused showcase). AI company / datacenter: a plain Wallet link
-           — no fake number; the real per-credit balances live on /wallet + the console strip. -->
-      <NuxtLink v-if="isTrader" to="/wallet" class="balance">
-        <span class="amount mono">$10,247.83</span>
-        <span class="cur">USD</span>
+      <!-- Trader: the real paper cash balance. AI company / datacenter: a plain Wallet link; the
+           per-credit balances live on /wallet + the console strip. -->
+      <NuxtLink v-if="isTrader" to="/portfolio" class="balance" title="Paper cash — no real money">
+        <span class="amount mono">{{ paperCash === null ? '—' : '$' + paperCash.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) }}</span>
+        <span class="cur">PAPER</span>
       </NuxtLink>
       <NuxtLink v-else to="/wallet" class="balance" title="Wallet — credit balances">
         <Wallet :size="14" />
@@ -229,16 +239,12 @@ function orgTypeLabel(t: 'personal' | 'lab' | 'enterprise'): string {
 
             <!-- Help / status -->
             <div class="um-section">
-              <a href="#" class="um-row um-item" role="menuitem">
-                <HelpCircle :size="14" /><span class="row-name">Help &amp; docs</span>
-                <ExternalLink :size="11" class="ext" />
-              </a>
-              <a href="#" class="um-row um-item" role="menuitem">
-                <Activity :size="14" /><span class="row-name">Status</span>
-                <span class="status-pill mono">
-                  <span class="status-dot" /> OPERATIONAL
-                </span>
-              </a>
+              <NuxtLink to="/onboarding/tour" class="um-row um-item" role="menuitem" @click="closeMenu">
+                <HelpCircle :size="14" /><span class="row-name">Product tour</span>
+              </NuxtLink>
+              <NuxtLink to="/status" class="um-row um-item" role="menuitem" @click="closeMenu">
+                <Activity :size="14" /><span class="row-name">System status</span>
+              </NuxtLink>
             </div>
 
             <!-- Sign out -->
@@ -510,21 +516,6 @@ function orgTypeLabel(t: 'personal' | 'lab' | 'enterprise'): string {
 
 /* External-link indicator + status pill */
 .ext { color: var(--text-3); }
-.status-pill {
-  display: inline-flex; align-items: center; gap: 5px;
-  padding: 2px 6px;
-  border-radius: var(--radius-sm);
-  background: var(--pos-soft);
-  color: var(--pos);
-  font-size: 9.5px;
-  font-weight: 700;
-  letter-spacing: 0.1em;
-}
-.status-pill .status-dot {
-  width: 5px; height: 5px;
-  border-radius: 50%;
-  background: currentColor;
-}
 
 /* Sign out — destructive */
 .um-signout {

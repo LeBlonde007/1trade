@@ -13,6 +13,8 @@ sandbox.env.example
 *.p12
 *-credentials.json
 vault-token
+# local dev keys (scripts/dev/ops.mjs)
+.dev/
 
 # --- Go ---
 /bin/
@@ -80,3 +82,4 @@ backups/
 
 # Generated CLI distribution (built into the web image at release; never committed)
 1Trade Frontend/public/cli/
+deploy/k8s/observability/rules.generated.yaml

@@ -4,19 +4,21 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/trade1/platform-core/internal/billing"
 	"github.com/trade1/platform-core/internal/config"
 	"github.com/trade1/platform-core/internal/domain"
 	"github.com/trade1/platform-core/internal/email"
 	"github.com/trade1/platform-core/internal/storage"
 	"github.com/trade1/platform-core/internal/store"
-	"github.com/google/uuid"
 )
 
 // Server wires config + store + the billing collaborators into an http.Handler.
@@ -28,6 +30,12 @@ type Server struct {
 	mailer  email.Sender
 	storage *storage.Store
 	mux     *http.ServeMux
+	// transfer funds and drains sub-accounts through the ledger (nil = not configured).
+	transfer billing.BudgetMover
+	// mfaBox seals TOTP secrets at rest.
+	mfaBox domain.SecretBox
+	// lookupTXT resolves DNS TXT records (SSO domain proof); tests replace it.
+	lookupTXT func(ctx context.Context, name string) ([]string, error)
 }
 
 // New builds the routed handler with the default billing collaborators (mock Stripe until a key is
@@ -55,6 +63,11 @@ func NewWithBilling(cfg config.Config, st *store.Store, stripe billing.StripeCli
 		objStore = &storage.Store{}
 	}
 	s := &Server{cfg: cfg, st: st, stripe: stripe, booker: booker, mailer: mailer, storage: objStore, mux: http.NewServeMux()}
+	s.mfaBox = mfaBox(cfg)
+	s.lookupTXT = net.DefaultResolver.LookupTXT
+	if t, ok := booker.(billing.BudgetMover); ok {
+		s.transfer = t // the real ledger client books purchases and moves team budgets
+	}
 	s.routes()
 	return s
 }
@@ -84,11 +97,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /v1/auth/keys", s.listKeys)
 	s.mux.HandleFunc("POST /v1/auth/keys", s.createKey)
 	s.mux.HandleFunc("DELETE /v1/auth/keys/{id}", s.revokeKey)
-	s.mux.HandleFunc("POST /v1/auth/keys/introspect", s.introspectKey) // internal (service token)
-	s.mux.HandleFunc("POST /v1/files/presign", s.presignUpload)        // object storage (Spaces) — presigned upload
-	s.mux.HandleFunc("GET /v1/conversations", s.listConversations)     // chat history (playground) — list
-	s.mux.HandleFunc("POST /v1/conversations", s.createConversation)   // create
-	s.mux.HandleFunc("GET /v1/conversations/{id}", s.getConversation)  // load full transcript
+	s.mux.HandleFunc("POST /v1/auth/keys/introspect", s.introspectKey)      // internal (service token)
+	s.mux.HandleFunc("POST /v1/files/presign", s.presignUpload)             // object storage (Spaces) — presigned upload
+	s.mux.HandleFunc("GET /v1/conversations", s.listConversations)          // chat history (playground) — list
+	s.mux.HandleFunc("POST /v1/conversations", s.createConversation)        // create
+	s.mux.HandleFunc("GET /v1/conversations/{id}", s.getConversation)       // load full transcript
 	s.mux.HandleFunc("PUT /v1/conversations/{id}", s.updateConversation)    // save transcript
 	s.mux.HandleFunc("DELETE /v1/conversations/{id}", s.deleteConversation) // delete
 	s.mux.HandleFunc("POST /v1/billing/checkout", s.createCheckout)
@@ -108,6 +121,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /v1/account/kyc", s.submitKYC)                      // F22 — submit identity verification
 	s.mux.HandleFunc("POST /v1/account/kyc/{tenant_id}/decision", s.reviewKYC) // F22 — internal compliance decision (service token)
 	// OAuth is scaffolded; real provider wiring (client secrets via Vault) is a follow-up.
+	s.teamRoutes()
+	s.mfaRoutes()
+	s.ssoRoutes()
+	s.wireRoutes()
 	s.mux.HandleFunc("GET /v1/auth/oauth/{provider}", notConfigured)
 	s.mux.HandleFunc("GET /v1/auth/oauth/{provider}/callback", notConfigured)
 }
@@ -123,9 +140,10 @@ func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
 }
 
 type credsBody struct {
-	Email      string `json:"email"`
-	Password   string `json:"password"`
-	TenantName string `json:"tenant_name"`
+	Email       string `json:"email"`
+	Password    string `json:"password"`
+	TenantName  string `json:"tenant_name"`
+	AccountType string `json:"account_type"` // signup only: trader | ai_company (default) | enterprise | datacenter
 }
 
 // signup creates an individual tenant + admin user and returns a token (auto-login).
@@ -133,6 +151,11 @@ func (s *Server) signup(w http.ResponseWriter, r *http.Request) {
 	var b credsBody
 	if err := json.NewDecoder(r.Body).Decode(&b); err != nil || b.Email == "" || b.Password == "" {
 		writeErr(w, http.StatusBadRequest, "bad_request", "email and password are required")
+		return
+	}
+	accountType, ok := domain.ParseAccountType(b.AccountType)
+	if !ok {
+		writeErr(w, http.StatusUnprocessableEntity, "bad_account_type", "account_type must be trader, ai_company, enterprise or datacenter")
 		return
 	}
 	hash, err := domain.HashPassword(b.Password)
@@ -144,7 +167,7 @@ func (s *Server) signup(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = b.Email
 	}
-	u, err := s.st.Signup(r.Context(), b.Email, hash, name)
+	u, err := s.st.SignupAs(r.Context(), b.Email, hash, name, accountType)
 	if errors.Is(err, store.ErrEmailTaken) {
 		writeErr(w, http.StatusConflict, "email_taken", "that email is already registered")
 		return
@@ -156,11 +179,11 @@ func (s *Server) signup(w http.ResponseWriter, r *http.Request) {
 	slog.Info("audit: signup", "user_id", u.ID, "tenant_id", u.TenantID)
 	_, _ = s.st.WriteAudit(r.Context(), store.AuditEntry{
 		TenantID: u.TenantID, ActorID: u.ID, Action: "tenant.signup",
-		TargetType: "tenant", TargetID: u.TenantID, After: map[string]any{"email": b.Email}, IsPaper: u.IsPaper,
+		TargetType: "tenant", TargetID: u.TenantID, After: map[string]any{"email": b.Email, "account_type": accountType}, IsPaper: u.IsPaper,
 	})
 	if raw := s.issueVerifyToken(r, u.ID); raw != "" {
 		link := email.VerifyURL(s.cfg.AppBaseURL, raw)
-		if err := s.mailer.SendVerification(b.Email, link); err != nil {
+		if err := s.mailer.SendVerification(r.Context(), b.Email, link); err != nil {
 			slog.Error("send verification email", "err", err, "user_id", u.ID)
 		}
 		if s.cfg.IsDev() && !s.mailer.Enabled() {
@@ -177,8 +200,8 @@ func (s *Server) signup(w http.ResponseWriter, r *http.Request) {
 	// No verification gate (local dev): the account is usable the moment it exists, so the starter
 	// grant belongs here. Granting only on verify would leave every account in a gate-less
 	// environment with a zero balance, while onboarding told the user credits were waiting.
-	// Same idempotency key as the verify path, so an account can never be granted twice.
-	s.grantTrialCredits(r, u.TenantID, u.ID)
+	// Same idempotency keys as the verify path, so an account can never be granted twice.
+	s.grantStarterBalances(r, u.TenantID, u.ID)
 	s.issue(w, http.StatusCreated, u.ID, domain.Claims{TenantID: u.TenantID, Roles: u.Roles, IsPaper: u.IsPaper})
 }
 
@@ -213,8 +236,27 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "email_unverified", "verify your email to sign in — check your inbox")
 		return
 	}
+	// A tenant that enforces SSO signs in through its IdP; admins keep password sign-in as the
+	// break-glass path (e.g. to repair a broken IdP configuration).
+	if enforced, err := s.st.SSOEnforced(r.Context(), au.TenantID); err != nil {
+		serverError(w, err)
+		return
+	} else if enforced && !domain.HasRole(au.Roles, domain.RoleAdmin) {
+		writeErr(w, http.StatusForbidden, "sso_required", "your organization signs in with single sign-on")
+		return
+	}
+	// Two-factor: the password alone earns only a 5-minute challenge, redeemed at /v1/auth/login/2fa.
+	if au.MFAEnabled {
+		ch, err := domain.IssueMFAChallenge(s.cfg.JWTSecret, au.UserID)
+		if err != nil {
+			serverError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"mfa_required": true, "mfa_token": ch})
+		return
+	}
 	s.issue(w, http.StatusOK, au.UserID, domain.Claims{
-		TenantID: au.TenantID, OrgID: au.OrgID, Roles: au.Roles, IsPaper: au.IsPaper,
+		TenantID: au.TenantID, OrgID: au.OrgID, SubAccountID: au.SubAccountID, Roles: au.Roles, IsPaper: au.IsPaper,
 	})
 }
 
@@ -249,6 +291,7 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user_id": idn.UserID, "email": idn.Email, "tenant_id": idn.TenantID,
 		"org_id": idn.OrgID, "roles": idn.Roles, "is_paper": idn.IsPaper, "kyc_status": idn.KYCStatus,
+		"sub_account_id": nilIfEmpty(idn.SubAccountID), "mfa_enabled": idn.MFAEnabled, "account_type": idn.AccountType,
 	})
 }
 
@@ -286,8 +329,10 @@ func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 		Name   string   `json:"name"`
 		Scopes []string `json:"scopes"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&b); err != nil || b.Name == "" {
-		writeErr(w, http.StatusBadRequest, "bad_request", "name is required")
+	// scopes is required by the contract; [] is a valid (empty) grant, a missing field is not — and
+	// letting a nil slice through would hit the column's NOT NULL as a 500.
+	if err := json.NewDecoder(r.Body).Decode(&b); err != nil || b.Name == "" || b.Scopes == nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", "name and scopes are required")
 		return
 	}
 	k, err := domain.GenerateAPIKey()
@@ -368,6 +413,14 @@ func (s *Server) introspectKey(w http.ResponseWriter, r *http.Request) {
 // notConfigured is the OAuth scaffold response until provider secrets are wired.
 func notConfigured(w http.ResponseWriter, _ *http.Request) {
 	writeErr(w, http.StatusNotImplemented, "not_configured", "OAuth provider not configured")
+}
+
+// nilIfEmpty renders "" as JSON null.
+func nilIfEmpty(v string) any {
+	if v == "" {
+		return nil
+	}
+	return v
 }
 
 // writeJSON writes a JSON response.

@@ -8,11 +8,11 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/trade1/platform-core/internal/domain"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/trade1/platform-core/internal/domain"
 )
 
 // ErrEmailTaken is returned when a signup email already exists.
@@ -48,9 +48,14 @@ type User struct {
 	IsPaper  bool
 }
 
-// Signup atomically creates an individual tenant + its first (admin) user. Returns ErrEmailTaken if
-// the email is already registered.
+// Signup atomically creates an individual ai_company tenant + its first (admin) user. Returns
+// ErrEmailTaken if the email is already registered.
 func (s *Store) Signup(ctx context.Context, email, passwordHash, tenantName string) (User, error) {
+	return s.SignupAs(ctx, email, passwordHash, tenantName, domain.AccountAICompany)
+}
+
+// SignupAs is Signup with the account type the user chose (it picks the product surface they see).
+func (s *Store) SignupAs(ctx context.Context, email, passwordHash, tenantName string, accountType domain.AccountType) (User, error) {
 	email = domain.NormalizeEmail(email) // one account per address regardless of case
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -60,8 +65,8 @@ func (s *Store) Signup(ctx context.Context, email, passwordHash, tenantName stri
 
 	tenantID := uuid.NewString()
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO tenants (id, name, kind, is_paper) VALUES ($1,$2,'individual',TRUE)`,
-		tenantID, tenantName); err != nil {
+		`INSERT INTO tenants (id, name, kind, is_paper, account_type) VALUES ($1,$2,'individual',TRUE,$3)`,
+		tenantID, tenantName, string(accountType)); err != nil {
 		return User{}, fmt.Errorf("insert tenant: %w", err)
 	}
 
@@ -90,18 +95,20 @@ type AuthUser struct {
 	Roles         []domain.Role
 	IsPaper       bool
 	EmailVerified bool
+	SubAccountID  string // "" = the tenant's main balance
+	MFAEnabled    bool
 }
 
 // GetUserByEmail loads the login record (joined with the tenant for is_paper). ok=false if no such user.
 func (s *Store) GetUserByEmail(ctx context.Context, email string) (AuthUser, bool, error) {
 	email = domain.NormalizeEmail(email) // match Signup's canonical form (case-insensitive login)
 	var u AuthUser
-	var org *string
+	var org, sub *string
 	var roles []string
 	err := s.pool.QueryRow(ctx,
-		`SELECT u.id, u.tenant_id, u.org_id, u.password_hash, u.roles, t.is_paper, u.email_verified
+		`SELECT u.id, u.tenant_id, u.org_id, u.password_hash, u.roles, t.is_paper, u.email_verified, u.sub_account_id::text, u.mfa_enabled
 		 FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.email = $1`, email).
-		Scan(&u.UserID, &u.TenantID, &org, &u.PasswordHash, &roles, &u.IsPaper, &u.EmailVerified)
+		Scan(&u.UserID, &u.TenantID, &org, &u.PasswordHash, &roles, &u.IsPaper, &u.EmailVerified, &sub, &u.MFAEnabled)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AuthUser{}, false, nil
 	}
@@ -111,6 +118,9 @@ func (s *Store) GetUserByEmail(ctx context.Context, email string) (AuthUser, boo
 	if org != nil {
 		u.OrgID = *org
 	}
+	if sub != nil {
+		u.SubAccountID = *sub
+	}
 	u.Roles = toRoles(roles)
 	return u, true, nil
 }
@@ -118,10 +128,12 @@ func (s *Store) GetUserByEmail(ctx context.Context, email string) (AuthUser, boo
 // Identity is the current-user view returned by /v1/auth/me. KYCStatus lets the web app render the
 // real-money gate without a second round trip (the gate reads it off the /me user object).
 type Identity struct {
-	UserID, Email, TenantID, OrgID string
-	Roles                          []domain.Role
-	IsPaper                        bool
-	KYCStatus                      domain.KYCStatus
+	UserID, Email, TenantID, OrgID, SubAccountID string
+	MFAEnabled                                   bool
+	Roles                                        []domain.Role
+	IsPaper                                      bool
+	KYCStatus                                    domain.KYCStatus
+	AccountType                                  domain.AccountType
 }
 
 // GetUserByID loads a user's identity by id (for /me). ok=false if not found.
@@ -129,11 +141,11 @@ func (s *Store) GetUserByID(ctx context.Context, id string) (Identity, bool, err
 	var idn Identity
 	var org *string
 	var roles []string
-	var kyc string
+	var kyc, accountType string
 	err := s.pool.QueryRow(ctx,
-		`SELECT u.id, u.email, u.tenant_id, u.org_id, u.roles, t.is_paper, t.kyc_status
+		`SELECT u.id, u.email, u.tenant_id, u.org_id, u.roles, t.is_paper, t.kyc_status, coalesce(u.sub_account_id::text, ''), u.mfa_enabled, t.account_type
 		 FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id = $1`, id).
-		Scan(&idn.UserID, &idn.Email, &idn.TenantID, &org, &roles, &idn.IsPaper, &kyc)
+		Scan(&idn.UserID, &idn.Email, &idn.TenantID, &org, &roles, &idn.IsPaper, &kyc, &idn.SubAccountID, &idn.MFAEnabled, &accountType)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Identity{}, false, nil
 	}
@@ -145,6 +157,7 @@ func (s *Store) GetUserByID(ctx context.Context, id string) (Identity, bool, err
 	}
 	idn.Roles = toRoles(roles)
 	idn.KYCStatus = domain.KYCStatus(kyc)
+	idn.AccountType = domain.AccountType(accountType)
 	return idn, true, nil
 }
 
@@ -246,6 +259,11 @@ type Purchase struct {
 	// predating 0007 are never back-filled, because an inferred price is not an observation.
 	UnitPriceUSD    string
 	ChargedUSDCents int64
+	// v1.9 payment methods (migration 0011): card | ach | wire.
+	Method            string
+	WireReference     string
+	WireReceivedCents int64
+	FailureReason     string
 }
 
 // CreatePurchase inserts a pending purchase linked to its Stripe checkout session.
@@ -264,11 +282,22 @@ func (s *Store) CreatePurchase(ctx context.Context, p Purchase, sessionID string
 	if p.ChargedUSDCents > 0 {
 		cents = p.ChargedUSDCents
 	}
+	method := p.Method
+	if method == "" {
+		method = "card"
+	}
+	var session, wireRef any
+	if sessionID != "" {
+		session = sessionID
+	}
+	if p.WireReference != "" {
+		wireRef = p.WireReference
+	}
 	_, err := s.pool.Exec(ctx,
 		`INSERT INTO purchases (id, tenant_id, amount, credit_type, currency, status, stripe_session_id, is_paper,
-		                        unit_price_usd, charged_usd_cents)
-		 VALUES ($1,$2,$3::numeric,$4,$5,'pending',$6,$7,$8::numeric,$9)`,
-		p.ID, p.TenantID, p.Amount, p.CreditType, p.Currency, sessionID, p.IsPaper, unitPrice, cents)
+		                        unit_price_usd, charged_usd_cents, method, wire_reference)
+		 VALUES ($1,$2,$3::numeric,$4,$5,'pending',$6,$7,$8::numeric,$9,$10,$11)`,
+		p.ID, p.TenantID, p.Amount, p.CreditType, p.Currency, session, p.IsPaper, unitPrice, cents, method, wireRef)
 	if err != nil {
 		return fmt.Errorf("insert purchase: %w", err)
 	}
@@ -291,19 +320,79 @@ func (s *Store) GetPurchaseBySession(ctx context.Context, sessionID string) (Pur
 	return p, true, nil
 }
 
-// MarkPurchasePaid settles a pending purchase: status→paid, stamps the Stripe event id + paid_at.
-// Idempotent — a replay (already paid) updates no rows and is not an error.
+// MarkPurchasePaid settles a pending or processing (ACH) purchase: status→paid, stamps the Stripe
+// event id + paid_at. Idempotent — a replay (already paid) updates no rows and is not an error. A
+// failed purchase is never revived.
 func (s *Store) MarkPurchasePaid(ctx context.Context, sessionID, eventID string) error {
 	_, err := s.pool.Exec(ctx,
 		`UPDATE purchases SET status='paid', stripe_event_id=$2, paid_at=now()
-		 WHERE stripe_session_id=$1 AND status='pending'`, sessionID, eventID)
+		 WHERE stripe_session_id=$1 AND status IN ('pending','processing')`, sessionID, eventID)
 	return err
+}
+
+// MarkPurchaseProcessing records that checkout finished but the money has not settled yet (ACH).
+func (s *Store) MarkPurchaseProcessing(ctx context.Context, sessionID string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE purchases SET status='processing' WHERE stripe_session_id=$1 AND status='pending'`, sessionID)
+	return err
+}
+
+// MarkPurchaseFailed records that the payment did not settle (e.g. an ACH debit bounced). A paid
+// purchase is never marked failed.
+func (s *Store) MarkPurchaseFailed(ctx context.Context, sessionID, reason string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE purchases SET status='failed', failure_reason=$2
+		WHERE stripe_session_id=$1 AND status IN ('pending','processing')`, sessionID, reason)
+	return err
+}
+
+// Wire errors.
+var (
+	ErrWireNotFound = errors.New("store: no such wire purchase")
+	ErrWireSettled  = errors.New("store: wire purchase is not pending")
+	ErrWireAmount   = errors.New("store: received amount does not match the invoice")
+)
+
+// MarkWireReceived settles a pending wire purchase when the recorded amount matches the invoice to
+// the cent. A replay of the same receipt returns the purchase with replayed=true.
+func (s *Store) MarkWireReceived(ctx context.Context, purchaseID string, cents int64, bankRef string) (p Purchase, replayed bool, err error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Purchase{}, false, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // rollback after commit is a no-op
+	var expected *int64
+	var received *int64
+	var ref *string
+	err = tx.QueryRow(ctx, `SELECT id, tenant_id, amount::text, credit_type, currency, status, is_paper, charged_usd_cents,
+		wire_received_cents, bank_reference FROM purchases WHERE id=$1 AND method='wire' FOR UPDATE`, purchaseID).
+		Scan(&p.ID, &p.TenantID, &p.Amount, &p.CreditType, &p.Currency, &p.Status, &p.IsPaper, &expected, &received, &ref)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Purchase{}, false, ErrWireNotFound
+	}
+	if err != nil {
+		return Purchase{}, false, err
+	}
+	if p.Status == "paid" && received != nil && *received == cents && ref != nil && *ref == bankRef {
+		return p, true, nil
+	}
+	if p.Status != "pending" {
+		return Purchase{}, false, ErrWireSettled
+	}
+	if expected == nil || *expected != cents {
+		return Purchase{}, false, ErrWireAmount
+	}
+	if _, err := tx.Exec(ctx, `UPDATE purchases SET status='paid', wire_received_cents=$2, bank_reference=$3, paid_at=now()
+		WHERE id=$1`, purchaseID, cents, bankRef); err != nil {
+		return Purchase{}, false, fmt.Errorf("wire received: %w", err)
+	}
+	p.Status = "paid"
+	return p, false, tx.Commit(ctx)
 }
 
 // ListPurchases returns a tenant's purchase history, newest first.
 func (s *Store) ListPurchases(ctx context.Context, tenantID string, limit int) ([]Purchase, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT id, tenant_id, amount::text, credit_type, currency, status, is_paper, created_at, paid_at
+		`SELECT id, tenant_id, amount::text, credit_type, currency, status, is_paper, created_at, paid_at,
+		        method, coalesce(wire_reference, ''), coalesce(charged_usd_cents, 0), coalesce(failure_reason, '')
 		 FROM purchases WHERE tenant_id=$1 ORDER BY created_at DESC LIMIT $2`, tenantID, limit)
 	if err != nil {
 		return nil, err
@@ -312,7 +401,8 @@ func (s *Store) ListPurchases(ctx context.Context, tenantID string, limit int) (
 	var out []Purchase
 	for rows.Next() {
 		var p Purchase
-		if err := rows.Scan(&p.ID, &p.TenantID, &p.Amount, &p.CreditType, &p.Currency, &p.Status, &p.IsPaper, &p.CreatedAt, &p.PaidAt); err != nil {
+		if err := rows.Scan(&p.ID, &p.TenantID, &p.Amount, &p.CreditType, &p.Currency, &p.Status, &p.IsPaper, &p.CreatedAt, &p.PaidAt,
+			&p.Method, &p.WireReference, &p.ChargedUSDCents, &p.FailureReason); err != nil {
 			return nil, err
 		}
 		out = append(out, p)

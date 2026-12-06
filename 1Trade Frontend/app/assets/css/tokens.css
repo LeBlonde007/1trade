@@ -204,6 +204,13 @@
 
   /* The mark's faceted gold, for gradient fills on dark ground */
   --gold-grad:        linear-gradient(180deg, #E8CD75 0%, #C9A233 100%);
+  /* The mark's bevelled facets (BrandLogo `faceted`): top and bottom stop of each facet */
+  --mark-flag-top:    #E8CD75;
+  --mark-flag-bottom: #C9A233;
+  --mark-stem-top:    #C9A544;
+  --mark-stem-bottom: #A87833;
+  --mark-base-top:    #A67433;
+  --mark-base-bottom: #6E4419;
 
   /* Typography stacks */
   --font-display:     'Inter Tight', 'Inter', system-ui, -apple-system, sans-serif;

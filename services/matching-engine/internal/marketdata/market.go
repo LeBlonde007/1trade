@@ -13,12 +13,12 @@ import (
 
 // Quote is a two-sided quote at an instant.
 type Quote struct {
-	Bid, Ask, Mid  float64
-	BidSize        float64
-	AskSize        float64
-	Spread         float64
-	SpreadBps      float64
-	AsOf           time.Time
+	Bid, Ask, Mid float64
+	BidSize       float64
+	AskSize       float64
+	Spread        float64
+	SpreadBps     float64
+	AsOf          time.Time
 }
 
 // Level is one aggregated order-book level.
@@ -47,9 +47,9 @@ type Print struct {
 
 // Candle is one OHLCV bar. Time is the bar-open in Unix seconds.
 type Candle struct {
-	Time                    int64
-	Open, High, Low, Close  float64
-	Volume                  float64
+	Time                   int64
+	Open, High, Low, Close float64
+	Volume                 float64
 }
 
 // Summary is a product's 24h rollup.
@@ -323,7 +323,7 @@ func DeterministicID(parts ...any) string {
 			_, _ = h.Write([]byte(v))
 		case int64:
 			var b [8]byte
-			binary.LittleEndian.PutUint64(b[:], uint64(v))
+			binary.LittleEndian.PutUint64(b[:], uint64(v)) //nolint:gosec // bit reinterpretation for hashing, not arithmetic
 			_, _ = h.Write(b[:])
 		}
 	}
